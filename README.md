@@ -228,6 +228,16 @@ All configuration is done within the add-on UI via the Settings modal (the gear 
 | Strip from panel names | (blank) | Comma-separated list of words or phrases to remove from panel display names. Useful when an integration prefixes every panel name with a brand or device type. Display only; nothing is renamed in Home Assistant. Example: `SunPower Inverter` strips that text from all card names. |
 | Re-discover | button | Forces a fresh inverter scan using the Energy Dashboard; clears the cached inverter list and re-runs discovery on the next refresh cycle |
 
+### Log Level
+
+The add-on's **Configuration** tab in HA (Settings > Add-ons > Solar Sentinel > Configuration) has a single `log_level` option: `debug`, `info` (default), `warning`, or `error`. At `info`, the log records only notable events such as startup, discovery results, and the array coming online or going offline. Set it to `debug` when troubleshooting; this also logs every HTTP request the page makes, plus routine refresh, discovery, and weather details. Restart the add-on after changing it.
+
+### Multi-Input Microinverters (Hoymiles, etc.)
+
+Some microinverters serve 2 or 4 panels from one box and report each panel as a separate channel. If the channel sensors are named with `ch1`, `ch2`, and so on (the OpenDTU and AhoyDTU convention for Hoymiles), Solar Sentinel splits the inverter into one panel per channel automatically. Keep the inverter's total energy sensor in the Energy Dashboard as usual; nothing else needs to change. Each channel's Today Wh comes from its own energy sensor (for OpenDTU, the channel's YieldTotal).
+
+For integrations that use other channel names, add each channel's total energy sensor to the Energy Dashboard as its own solar source instead of the inverter total, then click Re-discover. Solar Sentinel pairs each one with the power sensor of the same channel number (`ch1`, `channel_1`, `pv1`, `port_1`, `input_1`, `string_1`, or `mppt1`). Remove the inverter-level source when you do this, or HA will count production twice.
+
 ### Optional: Moon Phase
 
 The sun arc can show the current moon phase as an emoji icon in the pre-dawn area. This requires the built-in **Moon** integration. To install it: **Settings > Devices & Services > Add Integration**, search for "Moon", and add it. No configuration is needed; Solar Sentinel picks up `sensor.moon` automatically on the next refresh. If the Moon integration is not installed, the sun arc works normally and the icon is simply absent.

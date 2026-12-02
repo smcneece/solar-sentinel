@@ -8,6 +8,7 @@ import calendar
 import datetime
 import logging
 import math
+import re
 import zoneinfo
 from urllib.parse import urlencode
 
@@ -16,6 +17,10 @@ import aiohttp
 from ha_config import HA_API_URL, _HA_WS_URL, _headers, _token
 
 _LOGGER = logging.getLogger(__name__)
+
+# aiohttp caps WebSocket messages at 4 MB by default; large installs exceed that
+# on config/entity_registry/list alone, so the cap is removed for HA's own socket.
+_WS_MAX_MSG = 0
 
 
 # ── Basic HA config ─────────────────────────────────────────────────────
@@ -69,7 +74,7 @@ async def get_energy_config() -> dict:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=15)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=15)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -96,7 +101,7 @@ async def get_entity_registry() -> list:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=15)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=15)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -185,6 +190,9 @@ async def discover_solar_inverters() -> list:
       2. Entity registry -> map each energy entity to its device_id
       3. For each device, find the best power sensor (non-MPPT, device_class=power, unit W or kW)
       4. Energy entity and unit are already known from step 1
+
+    A device with several solar sources becomes one panel per source, each paired
+    with the power sensor sharing its channel number (see _match_channels).
     """
     energy_config = await get_energy_config()
     solar_energy_ids = [
@@ -198,7 +206,7 @@ async def discover_solar_inverters() -> list:
                         energy_config.get("energy_sources", []))
         return []
 
-    _LOGGER.info("Solar energy sensors from Energy Dashboard: %s", solar_energy_ids)
+    _LOGGER.debug("Solar energy sensors from Energy Dashboard: %s", solar_energy_ids)
 
     registry = await get_entity_registry()
     registry_by_id = {e["entity_id"]: e for e in registry}
@@ -210,12 +218,14 @@ async def discover_solar_inverters() -> list:
         if dev:
             by_device.setdefault(dev, []).append(e)
 
-    # Map each energy sensor to its device; skip any with no device_id
+    # Group energy sensors by device. A device with several solar sources is a
+    # multi-input microinverter (e.g. Hoymiles HMT) whose per-channel energy
+    # sensors were added to the Energy Dashboard individually.
     device_to_energy: dict = {}
     for eid in solar_energy_ids:
         dev = registry_by_id.get(eid, {}).get("device_id")
         if dev:
-            device_to_energy[dev] = eid
+            device_to_energy.setdefault(dev, []).append(eid)
         else:
             _LOGGER.warning("No device_id for energy sensor %s; skipping", eid)
 
@@ -223,51 +233,76 @@ async def discover_solar_inverters() -> list:
         _LOGGER.warning("Could not resolve any devices from energy sensors")
         return []
 
-    _LOGGER.info("Mapped %d energy sensors to %d device(s)",
-                 len(device_to_energy), len(device_to_energy))
+    _LOGGER.debug("Mapped %d energy sensors to %d device(s)",
+                 sum(len(v) for v in device_to_energy.values()), len(device_to_energy))
 
     # Fetch states for all entities on these devices only
     target_devices = set(device_to_energy.keys())
     candidate_ids = [
         e["entity_id"] for e in registry if e.get("device_id") in target_devices
     ]
-    _LOGGER.info("Candidate entity count: %d across %d device(s)",
+    _LOGGER.debug("Candidate entity count: %d across %d device(s)",
                  len(candidate_ids), len(target_devices))
     states = await get_entity_states_batch(candidate_ids)
 
+    def _attrs(eid):
+        return states.get(eid, {}).get("attributes", {})
+
+    def _energy_unit(eid):
+        unit = _attrs(eid).get("unit_of_measurement", "")
+        return unit if unit in ("Wh", "kWh") else None
+
     result = []
     for device_id in target_devices:
-        energy_eid = device_to_energy[device_id]
+        energy_eids = device_to_energy[device_id]
         device_entries = by_device.get(device_id, [])
+        device_eids = [e["entity_id"] for e in device_entries]
 
         power_candidates = []
-        energy_unit = None
-
-        for entry in device_entries:
-            eid = entry["entity_id"]
-            state = states.get(eid, {})
-            attrs = state.get("attributes", {})
-            dc = attrs.get("device_class", "")
+        for eid in device_eids:
+            attrs = _attrs(eid)
             unit = attrs.get("unit_of_measurement", "")
-
-            if eid == energy_eid:
-                energy_unit = unit if unit in ("Wh", "kWh") else None
-
-            if dc == "power" and unit in ("W", "kW"):
+            if attrs.get("device_class", "") == "power" and unit in ("W", "kW"):
                 power_candidates.append({
                     "entity_id": eid,
                     "name": attrs.get("friendly_name", eid),
                     "power_unit": unit,
-                    "device_id": device_id,
                     "is_mppt": "mppt" in eid.lower(),
                 })
 
         if not power_candidates:
-            _LOGGER.warning("No power sensor on device %s (energy: %s)", device_id, energy_eid)
+            _LOGGER.warning("No power sensor on device %s (energy: %s)", device_id, energy_eids)
             continue
+
+        if len(energy_eids) > 1:
+            channels = _match_channels(energy_eids, power_candidates, device_eids, _attrs)
+            if channels:
+                for ch in channels:
+                    ch["device_id"] = device_id
+                    ch["energy_unit"] = _energy_unit(ch["energy_entity_id"])
+                    ch["array_energy_entity_id"] = ch["energy_entity_id"]
+                    ch["array_energy_unit"] = ch["energy_unit"]
+                result.extend(channels)
+                continue
+            _LOGGER.warning(
+                "Device %s has %d solar sources but no per-channel power sensors could "
+                "be matched; showing it as a single panel", device_id, len(energy_eids))
+        else:
+            channels = _split_channels(power_candidates, device_eids, _attrs)
+            if channels:
+                for ch in channels:
+                    ch["device_id"] = device_id
+                    ch["energy_unit"] = (_energy_unit(ch["energy_entity_id"])
+                                         if ch["energy_entity_id"] else None)
+                    ch["array_energy_entity_id"] = energy_eids[0]
+                    ch["array_energy_unit"] = _energy_unit(energy_eids[0])
+                result.extend(channels)
+                _LOGGER.info("Split %s into %d channel panel(s)", energy_eids[0], len(channels))
+                continue
 
         non_mppt = [c for c in power_candidates if not c["is_mppt"]]
         best = (non_mppt or power_candidates)[0]
+        energy_eid = energy_eids[0]
 
         result.append({
             "entity_id": best["entity_id"],
@@ -275,15 +310,121 @@ async def discover_solar_inverters() -> list:
             "power_unit": best["power_unit"],
             "device_id": device_id,
             "energy_entity_id": energy_eid,
-            "energy_unit": energy_unit,
-            "device_entity_ids": [e["entity_id"] for e in device_entries],
+            "energy_unit": _energy_unit(energy_eid),
+            "array_energy_entity_id": energy_eid,
+            "array_energy_unit": _energy_unit(energy_eid),
+            "device_entity_ids": device_eids,
         })
 
     _LOGGER.info(
-        "Discovered %d solar inverter(s) from %d energy source(s)",
+        "Discovered %d solar panel(s) from %d energy source(s)",
         len(result), len(solar_energy_ids),
     )
     return sorted(result, key=lambda x: x["name"])
+
+
+_CHANNEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ch|channel|pv|port|input|string|dc|mppt)[ _-]?(\d{1,2})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# Narrower pattern for automatic splitting. "ch1"/"channel_1" is the OpenDTU and
+# AhoyDTU (Hoymiles) convention; "pv1"/"mppt1" on string inverters and SunPower
+# mean strings or DC inputs of a single panel, and splitting those would break
+# existing layouts.
+_SPLIT_CHANNEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ch|channel)[ _-]?(\d{1,2})(?![0-9])",
+    re.IGNORECASE,
+)
+
+
+def _channel_num(eid: str, attrs: dict, pattern=_CHANNEL_RE):
+    """Return the channel number in an entity_id or friendly name, or None.
+
+    Both are checked because users often rename one but not the other."""
+    for text in (eid.split(".", 1)[-1], attrs.get("friendly_name", "")):
+        m = pattern.search(text or "")
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _match_channels(energy_eids: list, power_candidates: list,
+                    device_eids: list, attrs_fn) -> list:
+    """Pair each per-channel energy sensor with the power sensor of the same channel.
+
+    Returns one panel descriptor per matched channel, or [] if nothing matched.
+    Channel 0 is skipped because OpenDTU and AhoyDTU use it for the AC side."""
+    power_by_ch = {}
+    for c in power_candidates:
+        n = _channel_num(c["entity_id"], attrs_fn(c["entity_id"]))
+        if n and n not in power_by_ch:
+            power_by_ch[n] = c
+
+    channels = []
+    for energy_eid in energy_eids:
+        n = _channel_num(energy_eid, attrs_fn(energy_eid))
+        power = power_by_ch.get(n) if n else None
+        if not power:
+            _LOGGER.warning("No matching channel power sensor for solar source %s", energy_eid)
+            continue
+        channels.append({
+            "entity_id": power["entity_id"],
+            "name": power["name"],
+            "power_unit": power["power_unit"],
+            "energy_entity_id": energy_eid,
+            "channel": n,
+            "device_entity_ids": [
+                eid for eid in device_eids if _channel_num(eid, attrs_fn(eid)) == n
+            ],
+        })
+    return channels
+
+
+def _split_channels(power_candidates: list, device_eids: list, attrs_fn) -> list:
+    """Split a single-source inverter into one panel per "chN" power sensor.
+
+    Used when the Energy Dashboard lists only the inverter total but the device
+    reports each DC input separately (Hoymiles via OpenDTU/AhoyDTU). Each channel's
+    Today Wh comes from its own lifetime energy sensor if one exists.
+    Returns [] unless at least two channels (1 and up) are found."""
+    power_by_ch = {}
+    for c in power_candidates:
+        n = _channel_num(c["entity_id"], attrs_fn(c["entity_id"]), _SPLIT_CHANNEL_RE)
+        if n and n not in power_by_ch:
+            power_by_ch[n] = c
+    if len(power_by_ch) < 2:
+        return []
+
+    eids_by_ch = {}
+    for eid in device_eids:
+        n = _channel_num(eid, attrs_fn(eid), _SPLIT_CHANNEL_RE)
+        if n:
+            eids_by_ch.setdefault(n, []).append(eid)
+
+    channels = []
+    for n in sorted(power_by_ch):
+        power = power_by_ch[n]
+        energy = [
+            eid for eid in eids_by_ch.get(n, [])
+            if attrs_fn(eid).get("device_class") == "energy"
+            and attrs_fn(eid).get("unit_of_measurement") in ("Wh", "kWh")
+        ]
+        # Prefer the lifetime counter; daily counters reset and their statistics
+        # are less reliable across the midnight reset.
+        energy.sort(key=lambda eid: (
+            attrs_fn(eid).get("state_class") != "total_increasing",
+            "total" not in eid.lower(),
+        ))
+        channels.append({
+            "entity_id": power["entity_id"],
+            "name": power["name"],
+            "power_unit": power["power_unit"],
+            "energy_entity_id": energy[0] if energy else None,
+            "channel": n,
+            "device_entity_ids": eids_by_ch.get(n, []),
+        })
+    return channels
 
 
 # ── Grid entity discovery ────────────────────────────────────────────────
@@ -324,7 +465,7 @@ async def discover_grid_entities() -> dict:
                 unit = states[eid].get("attributes", {}).get("unit_of_measurement", "kWh")
                 result[key] = unit if unit in ("Wh", "kWh") else "kWh"
 
-    _LOGGER.info("Grid entities: import=%s (%s), export=%s (%s)",
+    _LOGGER.debug("Grid entities: import=%s (%s), export=%s (%s)",
                  result["import_id"], result["import_unit"],
                  result["export_id"], result["export_unit"])
     return result
@@ -349,7 +490,7 @@ async def get_grid_stats_chart(import_id, import_unit: str,
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=30)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=30)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -442,7 +583,7 @@ async def discover_battery_sources() -> list:
     battery_srcs = [s for s in energy_config.get("energy_sources", [])
                     if s.get("type") == "battery"]
     if not battery_srcs:
-        _LOGGER.info("No battery sources in Energy Dashboard")
+        _LOGGER.debug("No battery sources in Energy Dashboard")
         return []
 
     registry = await get_entity_registry()
@@ -542,7 +683,7 @@ async def discover_battery_sources() -> list:
 
         invert_power = ha_invert
         if ha_invert:
-            _LOGGER.info("Battery %d: HA config reports inverted power sensor (stat_rate_inverted)", idx)
+            _LOGGER.debug("Battery %d: HA config reports inverted power sensor (stat_rate_inverted)", idx)
 
         result.append({
             "idx": idx,
@@ -562,7 +703,7 @@ async def discover_battery_sources() -> list:
     result.sort(key=lambda b: b["name"])
     for i, b in enumerate(result):
         b["idx"] = i
-    _LOGGER.info("Discovered %d battery source(s)", len(result))
+    _LOGGER.debug("Discovered %d battery source(s)", len(result))
     return result
 
 
@@ -596,7 +737,7 @@ async def get_battery_today_kwh(batteries: list, tz_name: str) -> dict:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=20)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=20)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -655,7 +796,7 @@ async def get_battery_stats_chart(charge_id, charge_unit: str,
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=30)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=30)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -725,7 +866,7 @@ async def rename_entity(entity_id: str, name) -> bool:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=15)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=15)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -786,7 +927,7 @@ async def get_today_wh(inverters: list, tz_name: str) -> dict:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=20)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=20)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -835,7 +976,7 @@ async def get_entity_stats_for_chart(entity_id: str, start_utc: datetime.datetim
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=30)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=30)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -912,7 +1053,7 @@ async def get_panel_history_from_statistics(entity_ids: list, date_str: str, tz_
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=30)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=30)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -962,7 +1103,7 @@ async def get_panel_history_from_statistics(entity_ids: list, date_str: str, tz_
     except Exception:
         _LOGGER.exception("Failed to fetch statistics fallback for %s", date_str)
 
-    _LOGGER.info("Statistics fallback for %s: %d series returned", date_str, len(result))
+    _LOGGER.debug("Statistics fallback for %s: %d series returned", date_str, len(result))
     return result
 
 
@@ -1282,7 +1423,7 @@ async def get_array_stats_chart(power_ids: list, kw_ids: set,
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=30)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=30)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -1389,7 +1530,7 @@ async def get_weather_forecast(tz_name: str) -> dict:
     # Prefer entities without "hourly" in the name (e.g. weather.nws over weather.nws_hourly)
     preferred = [e for e in weather_candidates if "hourly" not in e]
     weather_eid = (preferred or weather_candidates)[0]
-    _LOGGER.info("Fetching forecast from weather entity: %s (candidates: %s)", weather_eid, weather_candidates)
+    _LOGGER.debug("Fetching forecast from weather entity: %s (candidates: %s)", weather_eid, weather_candidates)
 
     try:
         tz = zoneinfo.ZoneInfo(tz_name) if tz_name else datetime.timezone.utc
@@ -1407,7 +1548,7 @@ async def get_weather_forecast(tz_name: str) -> dict:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
-                _HA_WS_URL, timeout=aiohttp.ClientTimeout(total=20)
+                _HA_WS_URL, max_msg_size=_WS_MAX_MSG, timeout=aiohttp.ClientTimeout(total=20)
             ) as ws:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=5)
                 if msg.get("type") != "auth_required":
@@ -1433,7 +1574,7 @@ async def get_weather_forecast(tz_name: str) -> dict:
                         forecasts = (resp_msg.get("result", {}).get("response", {})
                                      .get(weather_eid, {}).get("forecast", []))
                         forecast_type_used = fc_type
-                        _LOGGER.info("Using %s forecast from %s", fc_type, weather_eid)
+                        _LOGGER.debug("Using %s forecast from %s", fc_type, weather_eid)
                         break
                     _LOGGER.debug("Forecast type '%s' not supported by %s, trying next", fc_type, weather_eid)
     except Exception:
@@ -1497,7 +1638,7 @@ async def get_weather_forecast(tz_name: str) -> dict:
                 "low":  round(low)  if low  is not None else None,
             }
 
-    _LOGGER.info("Weather: today=%s, tomorrow=%s",
+    _LOGGER.debug("Weather: today=%s, tomorrow=%s",
                  result.get("today", {}).get("condition"),
                  result.get("tomorrow", {}).get("condition"))
     return result
@@ -1506,17 +1647,18 @@ async def get_weather_forecast(tz_name: str) -> dict:
 # ── Battery / debug discovery ────────────────────────────────────────────
 
 async def get_debug_info() -> dict:
-    """Gather battery discovery debug info for issue reporting.
+    """Gather solar and battery discovery debug info for issue reporting.
 
     Returns the raw Energy Dashboard config, all battery-type energy sources,
-    every entity that shares a device with a battery stat entity, and current
-    states for those entities. Universal: works with any integration."""
+    and current states of every entity that shares a device with a solar or
+    battery stat entity. Universal: works with any integration."""
     result = {
         "energy_config_raw": {},
         "battery_sources": [],
         "battery_device_entity_ids": [],
         "battery_device_entity_states": {},
-        "note": "Paste this JSON into a GitHub issue to help with battery feature development.",
+        "solar_device_entity_states": {},
+        "note": "Paste this JSON into a GitHub issue to help diagnose discovery problems.",
     }
 
     try:
@@ -1524,6 +1666,17 @@ async def get_debug_info() -> dict:
         result["energy_config_raw"] = energy_config
 
         sources = energy_config.get("energy_sources", [])
+        registry = await get_entity_registry()
+
+        solar_eids = {s["stat_energy_from"] for s in sources
+                      if s.get("type") == "solar" and s.get("stat_energy_from")}
+        solar_devices = {e["device_id"] for e in registry
+                         if e.get("entity_id") in solar_eids and e.get("device_id")}
+        solar_device_eids = sorted(e["entity_id"] for e in registry
+                                   if e.get("device_id") in solar_devices)
+        result["solar_device_entity_states"] = _debug_states(
+            await get_entity_states_batch(sorted(solar_eids | set(solar_device_eids))))
+
         battery_sources = [s for s in sources if s.get("type") == "battery"]
         result["battery_sources"] = battery_sources
 
@@ -1540,7 +1693,6 @@ async def get_debug_info() -> dict:
                 stat_eids.add(src["stat_energy_from"])
 
         # Find the device_ids these stat entities belong to
-        registry = await get_entity_registry()
         stat_devices = set()
         for entry in registry:
             if entry.get("entity_id") in stat_eids and entry.get("device_id"):
@@ -1556,21 +1708,25 @@ async def get_debug_info() -> dict:
 
         # Fetch current states for all of them
         all_eids = sorted(stat_eids | set(device_entity_ids))
-        states = await get_entity_states_batch(all_eids)
-        result["battery_device_entity_states"] = {
-            eid: {
-                "state": s.get("state"),
-                "attributes": {
-                    k: v for k, v in s.get("attributes", {}).items()
-                    if k in ("unit_of_measurement", "device_class", "state_class",
-                             "friendly_name", "last_updated")
-                },
-            }
-            for eid, s in states.items()
-        }
+        result["battery_device_entity_states"] = _debug_states(
+            await get_entity_states_batch(all_eids))
 
     except Exception:
         _LOGGER.exception("get_debug_info failed")
         result["error"] = "Exception during debug info gathering; check addon logs."
 
     return result
+
+
+def _debug_states(states: dict) -> dict:
+    return {
+        eid: {
+            "state": s.get("state"),
+            "attributes": {
+                k: v for k, v in s.get("attributes", {}).items()
+                if k in ("unit_of_measurement", "device_class", "state_class",
+                         "friendly_name", "last_updated")
+            },
+        }
+        for eid, s in states.items()
+    }

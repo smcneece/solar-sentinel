@@ -1,5 +1,5 @@
 import { st } from './state.js';
-import { fmtW, todayStr, currentMinutes, tzDayStartMs, tzHourMin, tzMinutes, tzWallToMs, applyHistoryToPanels, recolorPanels } from './utils.js';
+import { fmtW, todayStr, currentMinutes, tzDayStartMs, tzHourMin, tzMinutes, tzWallToMs, applyHistoryToPanels, recolorPanels, rediscoverMessage } from './utils.js';
 import { fetchGrid } from './layout.js';
 import { renderPanelGridMobile, switchPanelTab, loadPanelChart, savePanelRename } from './panels.js';
 import { renderSunArc } from './arc.js';
@@ -1026,12 +1026,23 @@ async function init() {
 
   // Settings tab actions
   document.getElementById('m-set-save-btn').addEventListener('click', saveSettings);
-  document.getElementById('m-set-rediscover-btn').addEventListener('click', async () => {
+  document.getElementById('m-set-rediscover-btn').addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Rediscovering...';
     try {
-      await fetch(`${window.BASE}/api/rediscover`, {method: 'POST'});
-      showToast('Rediscovering panels...');
-      setTimeout(fetchPanels, 3000);
-    } catch (e) { console.error(e); }
+      const resp = await fetch(`${window.BASE}/api/rediscover`, {method: 'POST'});
+      const r = resp.ok ? await resp.json() : null;
+      showToast(r ? rediscoverMessage(r) : 'Rediscovery failed; check the add-on log', 3500);
+      fetchPanels();
+    } catch (err) {
+      console.error(err);
+      showToast('Rediscovery failed; check the add-on log', 3500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   });
 
   // Panel detail modal

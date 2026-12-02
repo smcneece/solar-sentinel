@@ -5,6 +5,14 @@
 
 For full release notes and details on each version, see the [GitHub Releases page](https://github.com/smcneece/solar-sentinel/releases).
 
+## v2026.12.1 - Unreleased
+
+- Fixed inverter discovery failing on large Home Assistant installs with "Message size exceeds limit" in the log and 0 inverters found; HA's entity registry can exceed the 4 MB WebSocket message limit Solar Sentinel was using, so that limit has been removed for all connections to HA (thanks @TheOpsMgr)
+- The Re-discover button (desktop and mobile Settings) now waits for discovery to finish and shows a message with the result, such as "Found 18 panels, grid sensors, 1 battery", or a warning if no solar panels were found; previously the desktop Settings window just closed with no confirmation
+- Added support for multi-input microinverters (Hoymiles HM/HMT and similar) where one inverter serves 2 or 4 panels; when an inverter reports each panel as a numbered channel (`ch1`, `ch2`, ... as OpenDTU and AhoyDTU do), Solar Sentinel now shows each channel as its own panel automatically, with per-channel Today Wh from that channel's energy sensor and a detail view limited to that channel's sensors; no Energy Dashboard changes are needed, the inverter totals stay as they are; alternatively, if each channel's energy sensor is added to the Energy Dashboard as its own solar source, those are paired with their channel power sensors the same way; single-panel microinverters (SunPower, Enphase) and string inverters are unaffected (thanks @kschwender)
+- Download Debug Info now includes the entities and states of every solar device found through the Energy Dashboard, plus the list of discovered panels, so discovery problems with new integrations can be diagnosed from a single file
+- Added a `log_level` option on the add-on's Configuration tab (debug, info, warning, error; default info); HTTP request lines, which previously logged every API call the page made, now only appear at debug level, and routine hourly re-discovery and weather fetch details also moved to debug, so the default log only shows notable events
+
 ## v2026.08.2 - August 29, 2026
 
 - Data file writes (layout, settings, grid) are now atomic: the addon writes to a temp file and swaps it into place, so a power loss or container restart mid-write can no longer corrupt the saved layout

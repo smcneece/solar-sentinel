@@ -101,6 +101,14 @@ export function fmtTime(ts) {
   });
 }
 
+export function rediscoverMessage(r) {
+  if (!r || !r.panels) return 'No solar panels found. Check the Energy Dashboard solar sources.';
+  const parts = [`Found ${r.panels} panel${r.panels === 1 ? '' : 's'}`];
+  if (r.grid) parts.push('grid sensors');
+  if (r.batteries) parts.push(`${r.batteries} batter${r.batteries === 1 ? 'y' : 'ies'}`);
+  return parts.join(', ');
+}
+
 export function todayStr() {
   const p = tzParts(Date.now());
   return tzDateStr(p);

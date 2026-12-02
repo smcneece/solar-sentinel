@@ -1,7 +1,7 @@
 name: Solar Sentinel
 description: Visualize your solar panel array with live per-panel power and historical time-slider
 url: https://github.com/smcneece/solar-sentinel
-version: "2026.08.2"
+version: "2026.12.1"
 slug: solar_sentinel
 init: false
 arch:
@@ -14,5 +14,7 @@ ingress_port: 8100
 panel_icon: mdi:solar-panel
 panel_title: Solar Sentinel
 homeassistant_api: true
-options: {}
-schema: {}
+options:
+  log_level: info
+schema:
+  log_level: list(debug|info|warning|error)

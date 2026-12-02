@@ -954,9 +954,9 @@
 
 #app-toast {
   position: fixed;
-  bottom: 32px;
+  top: 50%;
   left: 50%;
-  transform: translateX(-50%) translateY(8px);
+  transform: translate(-50%, -50%) translateY(8px);
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
@@ -973,5 +973,5 @@
 
 #app-toast.visible {
   opacity: 1;
-  transform: translateX(-50%) translateY(0);
+  transform: translate(-50%, -50%);
 }

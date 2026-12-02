@@ -17,13 +17,17 @@ from aiohttp import web
 import ha_api
 import storage
 
+_LOG_LEVEL = getattr(logging, os.environ.get("LOG_LEVEL", "info").upper(), logging.INFO)
 logging.basicConfig(
-    level=logging.INFO,
+    level=_LOG_LEVEL,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# The frontend polls several endpoints per refresh; one access line per request floods the log.
+logging.getLogger("aiohttp.access").setLevel(
+    logging.DEBUG if _LOG_LEVEL <= logging.DEBUG else logging.WARNING)
 _LOGGER = logging.getLogger(__name__)
 
-VERSION = "2026.08.2"
+VERSION = "2026.12.1"
 _STARTUP_TS = str(int(time.time()))  # cache-busts static assets once per addon start/restart
 
 _inverters: list = []        # discovered inverter descriptors
@@ -97,13 +101,13 @@ async def do_refresh() -> bool:
 
     if (not _grid_entities or not _grid_entities.get("import_id")
             or (time.monotonic() - _grid_discovery_ts) > _REDISCOVER_INTERVAL):
-        _LOGGER.info("Running grid entity discovery...")
+        _LOGGER.debug("Running grid entity discovery...")
         _grid_entities = await ha_api.discover_grid_entities()
         _grid_discovery_ts = time.monotonic()
 
     if (not _battery_discovered
             or (time.monotonic() - _battery_discovery_ts) > _REDISCOVER_INTERVAL):
-        _LOGGER.info("Running battery discovery...")
+        _LOGGER.debug("Running battery discovery...")
         _batteries = await ha_api.discover_battery_sources()
         _battery_discovered = True
         _battery_discovery_ts = time.monotonic()
@@ -308,7 +312,7 @@ async def handle_api_history(request):
     # Fall back to long-term statistics (hourly resolution) if recorder has no data
     statistics_fallback = False
     if not history:
-        _LOGGER.info("No recorder data for %s, trying statistics fallback", date_str)
+        _LOGGER.debug("No recorder data for %s, trying statistics fallback", date_str)
         history = await ha_api.get_panel_history_from_statistics(power_ids, date_str, _ha_tz)
         statistics_fallback = bool(history)
 
@@ -409,8 +413,19 @@ async def handle_api_rediscover(request):
     _grid_entities = {}
     _batteries = []
     _battery_discovered = False
-    asyncio.ensure_future(do_refresh())
-    return web.Response(text='{"status":"ok"}', content_type="application/json")
+    try:
+        await do_refresh()
+    except Exception:
+        _LOGGER.exception("Manual re-discovery failed")
+    result = {
+        "status": "ok",
+        "panels": len(_inverters),
+        "grid": bool(_grid_entities.get("import_id") or _grid_entities.get("export_id")),
+        "batteries": len(_batteries),
+    }
+    _LOGGER.info("Manual re-discovery found %d panel(s), grid=%s, %d battery source(s)",
+                 result["panels"], result["grid"], result["batteries"])
+    return web.Response(text=json.dumps(result), content_type="application/json")
 
 
 async def handle_api_grid_get(request):
@@ -451,6 +466,10 @@ async def handle_api_panel_detail(request):
         return web.Response(status=404, text="Inverter not found")
 
     device_eids = inv.get("device_entity_ids", [])
+    # Channel entities were already filtered to this panel; some integrations
+    # name their channels "mppt1", "mppt2", so the MPPT exclusion must not apply.
+    if inv.get("channel") is None:
+        device_eids = [eid for eid in device_eids if "mppt" not in eid.lower()]
     states = await ha_api.get_entity_states_batch(device_eids)
 
     historical_ts = None
@@ -461,8 +480,7 @@ async def handle_api_panel_detail(request):
             historical_ts = ts_ms
             detail_eids = [
                 eid for eid in device_eids
-                if "mppt" not in eid.lower()
-                and states.get(eid, {}).get("attributes", {}).get("device_class", "") in _DETAIL_CLASSES
+                if states.get(eid, {}).get("attributes", {}).get("device_class", "") in _DETAIL_CLASSES
             ]
             hist_vals = await ha_api.get_entity_states_at_time(detail_eids, target_dt)
             for eid, val in hist_vals.items():
@@ -474,8 +492,6 @@ async def handle_api_panel_detail(request):
 
     sensors = []
     for eid in device_eids:
-        if "mppt" in eid.lower():
-            continue
         state = states.get(eid, {})
         attrs = state.get("attributes", {})
         dc = attrs.get("device_class", "")
@@ -714,10 +730,11 @@ async def handle_api_grid_chart(request):
     if not import_id and not export_id:
         return empty
 
-    solar_energy_ids = [inv["energy_entity_id"] for inv in _inverters
-                        if inv.get("energy_entity_id")]
-    solar_wh_eids = {inv["energy_entity_id"] for inv in _inverters
-                     if inv.get("energy_entity_id") and inv.get("energy_unit") == "Wh"}
+    # Split channel panels share their inverter's Energy Dashboard source, so dedupe.
+    solar_energy_ids = list(dict.fromkeys(inv["array_energy_entity_id"] for inv in _inverters
+                                          if inv.get("array_energy_entity_id")))
+    solar_wh_eids = {inv["array_energy_entity_id"] for inv in _inverters
+                     if inv.get("array_energy_entity_id") and inv.get("array_energy_unit") == "Wh"}
 
     try:
         tz = zoneinfo.ZoneInfo(_ha_tz) if _ha_tz else datetime.timezone.utc
@@ -1069,12 +1086,16 @@ async def handle_api_about(request):
 
 
 async def handle_api_debug(request):
-    """Battery/integration debug info for issue reporting. No sensitive data is included."""
+    """Solar/battery/integration debug info for issue reporting. No sensitive data is included."""
     mode = "Docker" if os.environ.get("HA_BASE_URL") else "Supervisor"
     debug = await ha_api.get_debug_info()
     debug["solar_sentinel_version"] = VERSION
     debug["mode"] = mode
     debug["inverters_discovered"] = len(_inverters)
+    debug["panels"] = [
+        {k: inv.get(k) for k in ("entity_id", "energy_entity_id", "channel", "power_unit")}
+        for inv in _inverters
+    ]
     debug["grid_entities"] = _grid_entities
     return web.Response(
         text=json.dumps(debug, indent=2),

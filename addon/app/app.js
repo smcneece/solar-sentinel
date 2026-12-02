@@ -1,5 +1,5 @@
 import { st, FINE_W, FINE_H } from './state.js';
-import { fmtW, todayStr, currentMinutes, sliderToTimestamp, applyHistoryToPanels, recolorPanels, tzMinutes, tzWallToMs } from './utils.js';
+import { fmtW, todayStr, currentMinutes, sliderToTimestamp, applyHistoryToPanels, recolorPanels, tzMinutes, tzWallToMs, rediscoverMessage } from './utils.js';
 import { renderSunArc } from './arc.js';
 import { applyLeftPanelVisibility, fetchArrayChart, fetchGridChart, fetchBatteryChart, drawArrayChart, drawGridChart, drawBatterySocChart, drawBatteryKwhChart, initChartTooltip, initGridChartTooltip, initBatteryChartTooltip } from './charts.js';
 import { renderPanels, fitViewGrid, openPanelModal, switchPanelTab, loadPanelChart, savePanelRename } from './panels.js';
@@ -678,13 +678,24 @@ async function init() {
     if (e.target === e.currentTarget) closeModal('settings-modal');
   });
   document.getElementById('settings-save-btn').addEventListener('click', saveSettings);
-  document.getElementById('settings-rediscover-btn').addEventListener('click', async () => {
-    document.getElementById('header-status').textContent = 'Re-discovering...';
+  document.getElementById('settings-rediscover-btn').addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Re-discovering...';
     try {
-      await fetch(`${window.BASE}/api/rediscover`, {method: 'POST'});
+      const resp = await fetch(`${window.BASE}/api/rediscover`, {method: 'POST'});
+      const r = resp.ok ? await resp.json() : null;
       closeModal('settings-modal');
-      setTimeout(fetchPanels, 3000);
-    } catch (e) { console.error(e); }
+      showToast(r ? rediscoverMessage(r) : 'Re-discovery failed; check the add-on log', 4000);
+      fetchPanels();
+    } catch (err) {
+      console.error(err);
+      showToast('Re-discovery failed; check the add-on log', 4000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   });
 
   document.getElementById('settings-export-btn').addEventListener('click', async () => {
