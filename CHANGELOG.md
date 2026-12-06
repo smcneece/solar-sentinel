@@ -5,7 +5,12 @@
 
 For full release notes and details on each version, see the [GitHub Releases page](https://github.com/smcneece/solar-sentinel/releases).
 
-## v2026.12.1 - Unreleased
+## v2026.12.2 - December 5, 2026
+
+- The Solar Sentinel sidebar entry is now visible to all Home Assistant users, not just administrators; previously standard (non-admin) users could not see or open it in the browser or the companion app (thanks @sjrx0213)
+- Panel renaming now only accepts panels Solar Sentinel discovered; since non-admin users can now open the add-on, this ensures the rename feature cannot be used to rename other entities in Home Assistant
+
+## v2026.12.1 - December 2, 2026
 
 - Fixed inverter discovery failing on large Home Assistant installs with "Message size exceeds limit" in the log and 0 inverters found; HA's entity registry can exceed the 4 MB WebSocket message limit Solar Sentinel was using, so that limit has been removed for all connections to HA (thanks @TheOpsMgr)
 - The Re-discover button (desktop and mobile Settings) now waits for discovery to finish and shows a message with the result, such as "Found 18 panels, grid sensors, 1 battery", or a warning if no solar panels were found; previously the desktop Settings window just closed with no confirmation

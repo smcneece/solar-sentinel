@@ -27,7 +27,7 @@ logging.getLogger("aiohttp.access").setLevel(
     logging.DEBUG if _LOG_LEVEL <= logging.DEBUG else logging.WARNING)
 _LOGGER = logging.getLogger(__name__)
 
-VERSION = "2026.12.1"
+VERSION = "2026.12.2"
 _STARTUP_TS = str(int(time.time()))  # cache-busts static assets once per addon start/restart
 
 _inverters: list = []        # discovered inverter descriptors
@@ -375,6 +375,10 @@ async def handle_api_rename(request):
         name = data.get("name", "").strip()
         if not entity_id:
             return web.Response(status=400, text="Missing entity_id")
+        # The panel is visible to non-admin users, and this call renames in HA's
+        # registry with the add-on's own access, so only discovered panels qualify.
+        if not any(i["entity_id"] == entity_id for i in _inverters):
+            return web.Response(status=404, text="Not a discovered panel")
 
         ha_name = name if name else None
         await ha_api.rename_entity(entity_id, ha_name)
